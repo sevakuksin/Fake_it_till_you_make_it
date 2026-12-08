@@ -28,11 +28,16 @@ import numpy as np
 
 from agents.discriminator.tool_discriminator import submit_discriminator
 from agents.generator.tool_generator import submit_generator
+from agent_support.submission_tool import Implementation, build_analysis_source
 from agent_support.reporting import DECISION_EXPLANATION, metric_note, regenerate_reports, write_reports
 
 
 ROOT = Path(__file__).resolve().parent
 ROLES = ("discriminator", "generator")
+# Versions that ran and were scored (rejected included); their fakes can be analysed by G.
+SCORED_STATUSES = ("baseline", "accepted", "rejected")
+ANALYSIS_TEMPLATE = ROOT / "agents" / "generator" / "template_analysis.py"
+ANALYSIS_MAX_VERSIONS = 10      # bound the analysis input to the most recent scored G versions
 SUBMITTERS = {"generator": submit_generator, "discriminator": submit_discriminator}
 BASELINES = {
     "generator": "return Outputs(total=np.zeros((inputs.n, 100, 2), dtype=np.float64))",
@@ -123,12 +128,24 @@ class Config:
     d_baseline: str = "constant"
     g_baseline: str = "zeros"           # "zeros" (unit-test default) or "noise"
     reject_identical: bool = False      # treat resubmitting the current source as a failed attempt
+    d_iterations: int | None = None     # D code updates per cycle (None: use n)
+    g_iterations: int | None = None     # G code updates per cycle (None: use n)
+    analysis_rounds: int = 0            # G analysis scripts before each G code update
+    analysis_chars: int = 4000          # max printed characters returned from one analysis
+
+    def iterations(self, role: str) -> int:
+        value = self.d_iterations if role == "discriminator" else self.g_iterations
+        return self.n if value is None else value
 
     def __post_init__(self):
         if self.cycles < 1 or self.n < 1 or self.retries < 0 or self.seed < 0:
             raise ValueError("cycles/n must be positive; retries/seed must be nonnegative")
         if self.script_timeout <= 0 or self.agent_timeout <= 0 or self.cpus <= 0:
             raise ValueError("Timeouts and CPU limit must be positive")
+        if any(value is not None and value < 1 for value in (self.d_iterations, self.g_iterations)):
+            raise ValueError("d_iterations/g_iterations must be positive")
+        if self.analysis_rounds < 0 or self.analysis_chars < 100:
+            raise ValueError("analysis_rounds must be nonnegative and analysis_chars at least 100")
         if self.d_baseline not in ("constant", "informative"):
             raise ValueError("d_baseline must be 'constant' or 'informative'")
         if not self.agent_command:
@@ -231,6 +248,45 @@ class DockerSandbox:
     def validate(self, source: Path, role: str) -> None:
         self._run(source, role, "validate")
 
+    def analyze(self, source: Path, fakes: dict, p_fake: dict) -> str:
+        """Run a G analysis script offline on G's own fakes and D's scores for them only."""
+        name = f"dealer-analysis-{uuid.uuid4().hex}"
+        limit = self.config.analysis_chars
+        with tempfile.TemporaryDirectory(prefix="dealer-analysis-") as temporary:
+            stage = Path(temporary)
+            candidate = stage / "candidate.py"
+            shutil.copyfile(source, candidate)
+            output = stage / "output"
+            output.mkdir()
+            archive = stage / "input.npz"
+            np.savez(archive, **{f"fakes__{key}": value for key, value in fakes.items()},
+                     **{f"pfake__{key}": value for key, value in p_fake.items()})
+            command = [
+                "docker", "run", "--rm", "--name", name,
+                "--network", "none", "--read-only", "--cap-drop", "ALL",
+                "--security-opt", "no-new-privileges", "--pids-limit", "64",
+                "--memory", self.config.memory, "--cpus", str(self.config.cpus),
+                "--user", f"{os.getuid()}:{os.getgid()}",
+                "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
+                "--env", "OPENBLAS_NUM_THREADS=1", "--env", "OMP_NUM_THREADS=1",
+                "--mount", f"type=bind,source={candidate},target=/candidate.py,readonly",
+                "--mount", f"type=bind,source={archive},target=/input.npz,readonly",
+                "--mount", f"type=bind,source={output},target=/output",
+                self.config.sandbox_image, "analyze", "--source", "/candidate.py", "--kind", "generator",
+                "--input", "/input.npz", "--output", "/output/analysis.txt", "--limit", str(limit),
+            ]
+            try:
+                process = subprocess.run(command, capture_output=True, text=True,
+                                         timeout=self.config.script_timeout)
+            except subprocess.TimeoutExpired:
+                return f"[the analysis script exceeded its {self.config.script_timeout:g} s time limit]"
+            finally:
+                subprocess.run(["docker", "rm", "--force", name], capture_output=True, timeout=10)
+            result = output / "analysis.txt"
+            if result.is_file() and not result.is_symlink():
+                return result.read_text(errors="replace")[:limit + 100]
+            return (process.stderr or "[the analysis produced no output]")[-limit:]
+
     def generate(self, source: Path, n: int, seed: int) -> np.ndarray:
         return self._run(source, "generator", "generate", n=n, seed=seed)
 
@@ -261,7 +317,8 @@ class DockerAgent:
             raise RuntimeError(process.stderr[-2000:] or "Agent command failed")
         try:
             response = json.loads(process.stdout)
-            if response["tool_name"] != f"submit_{role}" or not isinstance(response["arguments"], str):
+            expected = "submit_analysis" if request.get("mode") == "analysis" else f"submit_{role}"
+            if response["tool_name"] != expected or not isinstance(response["arguments"], str):
                 raise ValueError("Response must call this agent's submission tool")
             if not isinstance(response.get("rationale", ""), str):
                 raise ValueError("Rationale must be a string")
@@ -332,6 +389,9 @@ class Dealer:
         self.datasets = validate_datasets(datasets)
         # Disjoint real train/test halves: D fits on train, is scored on test.
         self.splits = split_datasets(self.datasets, config.seed)
+        # {generator version: {"fakes": (m, 100, 2), "p_fake": (m,)}} from its latest evaluation.
+        # Holds only G's own samples and D's verdict on them: never real data or D code.
+        self.g_archive: dict[str, dict] = {}
         self.metric = metric or BinaryCrossEntropy()
         self.sandbox = sandbox or DockerSandbox(config)
         self.agent = agent or DockerAgent(config)
@@ -401,6 +461,7 @@ class Dealer:
         d_stats = dict.fromkeys(("real_correct", "real_total", "fake_correct", "fake_total",
                                  "confident_errors", "sum_p_real", "sum_p_fake"), 0.0)
         g_feedback = []
+        archive_fakes, archive_p = [], []
         for index, (train_real, real) in enumerate(self.splits.values()):
             data_seed = int(np.random.SeedSequence([seed, index]).generate_state(1)[0])
             train_seed = int(np.random.SeedSequence([seed, index, 1]).generate_state(1)[0])
@@ -435,6 +496,8 @@ class Dealer:
             d_stats["sum_p_fake"] += float(p_fake.sum())
             # G only learns about ITS OWN fakes, indexed so it can regenerate them with
             # sample(n, generator_seed). No real data, no D code, no real-sample scores.
+            archive_fakes.append(fake)
+            archive_p.append(p_fake)
             ranked = np.argsort(-p_fake)
             g_feedback.append({
                 "dataset": index, "generator_seed": data_seed, "n": len(p_fake),
@@ -448,6 +511,8 @@ class Dealer:
             total += score * len(values)
             count += len(values)
         score = total / count
+        self.g_archive[pair["generator"]] = {"fakes": np.concatenate(archive_fakes),
+                                             "p_fake": np.concatenate(archive_p)}
         objectives = {role: float(self.metric.objective(role, score)) for role in ROLES}
         diagnostics = {
             "discriminator": {
@@ -478,6 +543,59 @@ class Dealer:
         self.save()
         return evaluation
 
+    def run_analyses(self, cycle: int, iteration: int) -> list[dict]:
+        """Let G write analysis scripts over its own earlier fakes and D's per-fake scores.
+
+        The scripts run in the offline sandbox. Their source and printed output are returned so
+        they can be shown to G when it writes its next generator. A failed round is logged and
+        skipped; it never blocks the code update.
+        """
+        history = self.histories["generator"]
+        records = sorted(history.data["implementations"].items(), key=lambda item: item[1]["version"])
+        keys = [key for key, record in records
+                if record["status"] in SCORED_STATUSES and key in self.g_archive][-ANALYSIS_MAX_VERSIONS:]
+        if not keys:
+            self.log("    No scored generator outputs yet; skipping analysis.")
+            return []
+        fakes = {key: self.g_archive[key]["fakes"] for key in keys}
+        p_fake = {key: self.g_archive[key]["p_fake"] for key in keys}
+        folder = history.path / "analyses"
+        folder.mkdir(exist_ok=True)
+        analyses = []
+        for round_number in range(1, self.config.analysis_rounds + 1):
+            stem = f"analysis_c{cycle:03d}_i{iteration:02d}_r{round_number:02d}"
+            self.log(f"\n  Generator analysis {round_number}/{self.config.analysis_rounds} "
+                     f"(iteration {iteration}) over {len(keys)} earlier version(s)")
+            try:
+                response = self.agent.request("generator", {
+                    "role": "generator", "mode": "analysis", "history_dir": f"history/{self.run_id}",
+                    "cycle": cycle, "iteration": iteration, "attempt": 0, "analysis_round": round_number,
+                    "api_timeout": self.config.agent_timeout * 0.9, "analyses": analyses,
+                    "available": {key: list(value.shape) for key, value in fakes.items()},
+                })
+                body = Implementation.model_validate_json(response["arguments"]).body
+                source = build_analysis_source(body, ANALYSIS_TEMPLATE)
+            except (RuntimeError, ValueError, SyntaxError) as error:
+                self.log(f"    Analysis request failed; continuing without it: {str(error)[:300]}")
+                history.data.setdefault("analyses", []).append(
+                    {"cycle": cycle, "iteration": iteration, "round": round_number, "at": now(), "error": str(error)})
+                history.save()
+                continue
+            path = folder / f"{stem}.py"
+            path.write_text(source)
+            self.log("    Running the analysis offline on G's own fakes...")
+            output = self.sandbox.analyze(path, fakes, p_fake)
+            (folder / f"{stem}.txt").write_text(output)
+            analyses.append({"round": round_number, "script": body, "output": output})
+            history.data.setdefault("analyses", []).append({
+                "cycle": cycle, "iteration": iteration, "round": round_number, "at": now(),
+                "file": f"analyses/{stem}.py", "output_file": f"analyses/{stem}.txt",
+                "versions": keys, "rationale": response.get("rationale", ""),
+            })
+            history.save()
+            self.log(f"    Analysis printed {len(output)} characters.")
+        return analyses
+
     def improve(self, role: str, cycle: int):
         seed = int(np.random.SeedSequence([self.config.seed, cycle, ROLES.index(role)]).generate_state(1)[0])
         context = {"cycle": cycle, "phase": role, "iteration": 0}
@@ -487,7 +605,8 @@ class Dealer:
         frozen = pair[opponent]
         opponent_file = self.histories[opponent].data["implementations"][frozen]["file"]
         incumbent_file = history.data["implementations"][pair[role]]["file"]
-        self.log(f"\nCycle {cycle}/{self.config.cycles} — improve {role.title()} ({self.config.n} iterations)")
+        iterations = self.config.iterations(role)
+        self.log(f"\nCycle {cycle}/{self.config.cycles} — improve {role.title()} ({iterations} iterations)")
         self.log(f"  Frozen {opponent}: {opponent_file}")
         self.log(f"  Active {role}: {incumbent_file}")
         self.log("  Evaluating the incumbent for a fair comparison in this phase...")
@@ -495,8 +614,10 @@ class Dealer:
         self.log(f"  Phase baseline: {self.metric.name}={best['metrics'][self.metric.name]:.10g}; "
                  f"{role} selection loss={best['objectives'][role]:.10g} (lower is better).")
         self.update_reports()
-        for iteration in range(1, self.config.n + 1):
+        for iteration in range(1, iterations + 1):
             previous_attempt = None
+            analyses = (self.run_analyses(cycle, iteration)
+                        if role == "generator" and self.config.analysis_rounds else [])
             for attempt in range(self.config.retries + 1):
                 context = {"cycle": cycle, "phase": role, "iteration": iteration, "attempt": attempt}
                 key = None
@@ -505,7 +626,7 @@ class Dealer:
                 incumbent_file = history.data["implementations"][pair[role]]["file"]
                 stage = "generation"
                 started = time.monotonic()
-                self.log(f"\n  {role.title()} iteration {iteration}/{self.config.n}, "
+                self.log(f"\n  {role.title()} iteration {iteration}/{iterations}, "
                          f"attempt {attempt + 1}/{self.config.retries + 1}")
                 self.log(f"    Candidate: {filename}; parent: {incumbent_file}")
                 try:
@@ -518,7 +639,7 @@ class Dealer:
                     response = self.agent.request(role, {
                         "role": role, "history_dir": f"history/{self.run_id}",
                         **context, "api_timeout": self.config.agent_timeout * 0.9,
-                        "previous_attempt": previous_attempt,
+                        "previous_attempt": previous_attempt, "analyses": analyses,
                     })
                     stage = "validation"
                     self.log("    Validating syntax, output contract, and determinism in an offline container...")
@@ -598,8 +719,11 @@ class Dealer:
         self.save()
         try:
             self.log(f"Dealer run: {self.run_id}")
-            self.log(f"Plan: {self.config.cycles} cycles; {self.config.n} D iterations then "
-                     f"{self.config.n} G iterations per cycle; up to {self.config.retries + 1} attempts per iteration.")
+            self.log(f"Plan: {self.config.cycles} cycles; {self.config.iterations('discriminator')} D iterations then "
+                     f"{self.config.iterations('generator')} G iterations per cycle"
+                     + (f", each G iteration preceded by {self.config.analysis_rounds} analysis round(s)"
+                        if self.config.analysis_rounds else "")
+                     + f"; up to {self.config.retries + 1} attempts per iteration.")
             self.log(f"Data: {len(self.datasets)} datasets, {sum(len(data) for data in self.datasets.values())} "
                      "real samples; 100 coordinate pairs per sample. Each evaluation mixes equal real/fake counts.")
             self.log(metric_note(self.metric.name))
@@ -697,7 +821,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cycles", type=int, help="Number of complete D-then-G cycles (required for a new run)")
     parser.add_argument("--report-run", metavar="RUN_ID", help="Regenerate reports for an existing run without Docker or model calls")
-    parser.add_argument("--n", type=int, default=2, help="Improvement iterations per phase (default: 2)")
+    parser.add_argument("--n", type=int, default=2, help="Default code updates per phase (default: 2)")
+    parser.add_argument("--d-iterations", type=int, help="D code updates per cycle (default: --n)")
+    parser.add_argument("--g-iterations", type=int, help="G code updates per cycle (default: --n)")
+    parser.add_argument("--analysis-rounds", type=int, default=1,
+                        help="G analysis scripts before each G code update; 0 disables (default: 1)")
+    parser.add_argument("--analysis-chars", type=int, default=4000,
+                        help="Max printed characters shown to G from one analysis (default: 4000)")
     parser.add_argument("--retries", type=int, default=5, help="Retries after a failed attempt (default: 5)")
     parser.add_argument("--seed", type=int, default=0)
     data = parser.add_mutually_exclusive_group()

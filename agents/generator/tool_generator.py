@@ -39,3 +39,20 @@ def submit_generator(
         submission.model_dump_json(), output_dir,
         template_dir=Path(__file__).parent, validator=validator, filename=filename,
     )
+
+
+ANALYSIS_TOOL = {
+    "type": "function",
+    "name": "submit_analysis",
+    "description": (
+        "Submit only the body of analyze(fakes, p_fake), without a function declaration or "
+        "Markdown. fakes maps each of your scored generator versions to a NumPy array "
+        "(m, 100, 2) of the test fakes it produced; p_fake maps the same versions to arrays "
+        "(m,) of the discriminator's probability that each of those samples is fake. NumPy is "
+        "available as np. Print what you want to learn; printed output is truncated to a few "
+        "thousand characters. The script runs offline, has no real data, and its output is "
+        "shown to you when you write the next generator."
+    ),
+    "strict": True,
+    "parameters": Implementation.model_json_schema(),
+}

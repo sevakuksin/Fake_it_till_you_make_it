@@ -37,9 +37,17 @@ def summarize_feedback(role: str, feedback: dict | None) -> str:
         real, fake = feedback.get("accuracy_on_real"), feedback.get("accuracy_on_fake")
         return (f"correct on real samples: {real:.0%}, correct on fake samples: {fake:.0%}"
                 if real is not None and fake is not None else "no feedback recorded")
-    caught = sum(item.get("caught_by_D", 0) for item in feedback.get("own_fakes", []))
-    total = sum(item.get("n", 0) for item in feedback.get("own_fakes", []))
-    return f"D flagged {caught} of your {total} fakes as fake" if total else "no feedback recorded"
+    items = feedback.get("own_fakes", [])
+    caught = sum(item.get("caught_by_D", 0) for item in items)
+    total = sum(item.get("n", 0) for item in items)
+    if not total:
+        return "no feedback recorded"
+    text = f"D flagged {caught} of your {total} fakes as fake"
+    quantiles = [item.get("p_fake_quantiles_10_50_90") for item in items if item.get("p_fake_quantiles_10_50_90")]
+    if len(quantiles) == 1:
+        low, median, high = quantiles[0]
+        text += f"; D's P(fake) on your fakes: median {median}, 10-90% range {low}-{high}"
+    return text
 
 
 def version_history(role: str, history: Path, metadata: dict) -> str:
@@ -77,6 +85,9 @@ def build_prompt(role: str, request: dict, workspace: Path, history: Path, metad
         f"## Submission rules\n{tool_description}",
         f"## Your versions so far (oldest first)\n{version_history(role, history, metadata)}",
     ]
+    analyses = request.get("analyses") or []
+    if analyses:
+        parts.append("## Your analyses of your own fakes (this iteration)\n" + format_analyses(analyses))
     previous = request.get("previous_attempt")
     if previous:
         error = (previous.get("error") or "")[-1500:]
@@ -93,6 +104,33 @@ def build_prompt(role: str, request: dict, workspace: Path, history: Path, metad
     return "\n\n".join(parts)
 
 
+def format_analyses(analyses: list[dict]) -> str:
+    return "\n\n".join(
+        f"### Analysis round {item['round']}\n```python\n{item['script']}\n```\nPrinted output:\n```\n{item['output']}\n```"
+        for item in analyses)
+
+
+def build_analysis_prompt(request: dict, workspace: Path, history: Path, metadata: dict, tool_description: str) -> str:
+    template = workspace / "template_analysis.py"
+    available = request.get("available") or {}
+    parts = [
+        "## This turn: ANALYSIS, not generator code\n"
+        "Write a script that inspects your own earlier fakes and the discriminator's P(fake) for each "
+        "of them. Its printed output will be shown to you when you next write the generator. Use it "
+        "to find out what makes D flag your samples, e.g. how flagged and unflagged fakes differ.",
+        "## The file you write\nYou write only the body of `analyze` in this template:",
+        "```python\n" + (template.read_text() if template.is_file() else "(template not available)") + "\n```",
+        f"## Submission rules\n{tool_description}",
+        "## Data passed to analyze (version: array shape)\n"
+        + "\n".join(f"- {key}: fakes {shape}" for key, shape in available.items()),
+        f"## Your generator versions so far (oldest first)\n{version_history('generator', history, metadata)}",
+    ]
+    if request.get("analyses"):
+        parts.append("## Your earlier analyses this iteration\n" + format_analyses(request["analyses"]))
+    parts.append(f"## Now\nAnalysis round {request.get('analysis_round')}: submit the body of analyze.")
+    return "\n\n".join(parts)
+
+
 def run_turn(request: dict, workspace: Path = Path("/work")) -> dict:
     role = request["role"]
     if role not in ("generator", "discriminator"):
@@ -102,7 +140,10 @@ def run_turn(request: dict, workspace: Path = Path("/work")) -> dict:
         raise ValueError("History must belong to this agent's workspace")
     sys.path.insert(0, str(workspace))
     tool_module = importlib.import_module(f"tool_{role}")
-    schema = getattr(tool_module, f"{role.upper()}_TOOL")
+    mode = request.get("mode", "code")
+    if mode == "analysis" and role != "generator":
+        raise ValueError("Only the generator agent has an analysis turn")
+    schema = getattr(tool_module, "ANALYSIS_TOOL" if mode == "analysis" else f"{role.upper()}_TOOL")
     tool = {"type": "function", "function": {key: value for key, value in schema.items() if key != "type"}}
     packages = sorted(f"{item.metadata['Name']}=={item.version}" for item in importlib.metadata.distributions())
     metadata = json.loads((history / "metadata.json").read_text())
@@ -148,15 +189,18 @@ def run_turn(request: dict, workspace: Path = Path("/work")) -> dict:
         )
     else:
         system += (
-            " Feedback reports how many of your fakes D flagged as fake. You never see real "
-            "data or D's code."
+            " Feedback reports how many of your fakes D flagged as fake and how confident it was. "
+            "You never see real data or D's code. Before each generator update you may get an "
+            "analysis turn: a script you write that runs on your own fakes and D's score for each."
         )
     reply = client.chat.completions.create(
         model=model,
         messages=[
             {"role": "system", "content": system},
-            {"role": "user", "content": build_prompt(role, request, workspace, history, metadata,
-                                                     schema.get("description", ""))},
+            {"role": "user", "content": (
+                build_analysis_prompt(request, workspace, history, metadata, schema.get("description", ""))
+                if mode == "analysis" else
+                build_prompt(role, request, workspace, history, metadata, schema.get("description", "")))},
         ],
         tools=[tool],
         tool_choice={"type": "function", "function": {"name": schema["name"]}},

@@ -74,3 +74,16 @@ def submit_python(
         return {"ok": True, "path": str(path.resolve())}
     except (ValueError, SyntaxError, OSError, RuntimeError) as error:
         return {"ok": False, "error": str(error)}
+
+
+def build_analysis_source(body: str, template: str | Path) -> str:
+    """Paste an analysis body into template_analysis.py, keeping the template's docstring."""
+    tree = ast.parse(Path(template).read_text())
+    target = next(node for node in tree.body
+                  if isinstance(node, ast.FunctionDef) and node.name == "analyze")
+    implementation = ast.parse("def implementation():\n" + indent(body, "    "))
+    docstring = target.body[:1] if ast.get_docstring(target) else []
+    target.body = docstring + implementation.body[0].body
+    source = ast.unparse(ast.fix_missing_locations(tree)) + "\n"
+    compile(source, "analysis.py", "exec")
+    return source

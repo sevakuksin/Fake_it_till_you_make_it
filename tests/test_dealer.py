@@ -18,7 +18,7 @@ from Dealer import (
     BASELINES, BinaryCrossEntropy, Config, Dealer, DockerAgent, DockerSandbox,
     ExecutionError, load_datasets, preflight, validate_datasets,
 )
-from agent_support.sandbox_runner import execute, load_candidate
+from agent_support.sandbox_runner import execute, load_candidate, run_analysis
 from agent_support.submission_tool import Submission, build_source, submit_python
 from agent_support import agent_runner
 from agent_support.command_runner import run_command
@@ -48,6 +48,15 @@ class FixtureSandbox:
         except Exception as error:
             raise ExecutionError("generator", str(error)) from error
 
+    def analyze(self, source, fakes, p_fake):
+        self.calls.append(("analysis", source))
+        self.analysis_inputs = getattr(self, "analysis_inputs", []) + [(dict(fakes), dict(p_fake))]
+        with tempfile.TemporaryDirectory() as temporary:
+            archive = Path(temporary) / "input.npz"
+            np.savez(archive, **{f"fakes__{k}": v for k, v in fakes.items()},
+                     **{f"pfake__{k}": v for k, v in p_fake.items()})
+            return run_analysis(source, archive)
+
     def discriminate(self, source, values, train_values=None, train_labels=None):
         self.calls.append(("discriminator", source))
         try:
@@ -62,8 +71,14 @@ class FixtureAgent:
         self.bodies = {role: iter(values) for role, values in bodies.items()}
         self.requests = []
 
+    analysis_body = ("for key in fakes:\n"
+                     "    print(key, fakes[key].shape, 'mean p_fake', round(float(p_fake[key].mean()), 3))")
+
     def request(self, role, request):
         self.requests.append((role, request))
+        if request.get("mode") == "analysis":
+            return {"tool_name": "submit_analysis", "arguments": json.dumps({"body": self.analysis_body}),
+                    "rationale": "Trusted test fixture"}
         body = next(self.bodies[role], BASELINES[role])
         return {"tool_name": f"submit_{role}", "arguments": json.dumps({"body": body}),
                 "rationale": "Trusted test fixture"}
@@ -115,6 +130,71 @@ class DealerTests(unittest.TestCase):
             self.assertNotIn("private-real", serialized)
             self.assertNotIn("values", serialized)
             self.assertNotIn("source", serialized)
+
+    def test_separate_iteration_counts_and_analysis_rounds(self):
+        dealer = self.make_dealer({"discriminator": [], "generator": [GOOD_G, BAD_G, GOOD_G]},
+                                  n=1, d_iterations=1, g_iterations=3, analysis_rounds=2)
+        result = self.run_dealer(dealer)
+        phases = [event["phase"] for event in result["events"] if "accepted" in event]
+        self.assertEqual(phases.count("discriminator"), 1)
+        self.assertEqual(phases.count("generator"), 3)
+        modes = [request.get("mode") for role, request in self.agent.requests if role == "generator"]
+        self.assertEqual(modes.count("analysis"), 3 * 2)
+        # Every G code request carries the analyses of its iteration, with their printed output.
+        code_requests = [request for role, request in self.agent.requests
+                         if role == "generator" and request.get("mode") != "analysis"]
+        for request in code_requests:
+            self.assertEqual([item["round"] for item in request["analyses"]], [1, 2])
+            self.assertIn("mean p_fake", request["analyses"][0]["output"])
+        history = dealer.histories["generator"]
+        self.assertEqual(len(history.data["analyses"]), 6)
+        self.assertTrue((history.path / history.data["analyses"][0]["output_file"]).is_file())
+
+    def test_analysis_input_is_only_own_fakes_and_their_scores(self):
+        dealer = self.make_dealer({"discriminator": [], "generator": [GOOD_G]},
+                                  n=1, analysis_rounds=1)
+        self.run_dealer(dealer)
+        fakes, p_fake = self.sandbox.analysis_inputs[0]
+        self.assertEqual(set(fakes), set(p_fake))
+        for key, array in fakes.items():
+            self.assertTrue(key.startswith("generator_"))
+            self.assertEqual(array.shape[1:], (100, 2))
+            self.assertEqual(p_fake[key].shape, (len(array),))
+            self.assertTrue(np.all((p_fake[key] >= 0) & (p_fake[key] <= 1)))
+            # The fixture's real samples are all 4.0; none may appear in the analysis input.
+            self.assertFalse(np.any(np.all(array == 4.0, axis=(1, 2))))
+
+    def test_analysis_errors_are_returned_as_text(self):
+        source = self.root / "analysis.py"
+        source.write_text("def analyze(fakes, p_fake):\n    print('before')\n    raise ValueError('BROKEN')\n")
+        archive = self.root / "input.npz"
+        np.savez(archive, fakes__g=np.zeros((2, 100, 2)), pfake__g=np.ones(2))
+        text = run_analysis(source, archive)
+        self.assertIn("before", text)
+        self.assertIn("BROKEN", text)
+        self.assertIn("raised an error", text)
+
+    def test_analysis_output_is_truncated(self):
+        source = self.root / "analysis.py"
+        source.write_text("def analyze(fakes, p_fake):\n    print('x' * 10000)\n")
+        archive = self.root / "input.npz"
+        np.savez(archive, fakes__g=np.zeros((1, 100, 2)), pfake__g=np.ones(1))
+        self.assertIn("truncated at 500", run_analysis(source, archive, limit=500))
+
+    def test_analysis_prompt_shows_template_data_and_versions(self):
+        workspace = ROOT / "agents" / "generator"
+        history = self.root / "history"
+        history.mkdir()
+        (history / "own.py").write_text("def run(inputs):\n    return 'OWN_SOURCE'\n")
+        metadata = {"current": "own", "implementations": {"own": {
+            "version": 0, "file": "own.py", "status": "accepted", "evaluations": []}}}
+        request = {"analysis_round": 1, "available": {"own": [50, 100, 2]},
+                   "analyses": [{"round": 1, "script": "print(1)", "output": "EARLIER_OUTPUT"}]}
+        prompt = agent_runner.build_analysis_prompt(request, workspace, history, metadata, "TOOL_RULES")
+        for expected in ("def analyze(fakes: dict, p_fake: dict)", "TOOL_RULES", "own: fakes [50, 100, 2]",
+                         "OWN_SOURCE", "EARLIER_OUTPUT"):
+            self.assertIn(expected, prompt)
+        self.assertNotIn("real", prompt.split("## Data passed")[1].split("##")[0].lower())
 
     def test_tied_candidates_are_rejected(self):
         dealer = self.make_dealer({"discriminator": [], "generator": []}, n=1)

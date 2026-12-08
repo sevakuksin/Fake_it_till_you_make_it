@@ -1,6 +1,9 @@
 """Entrypoint used only in ephemeral Docker containers with networking disabled."""
 
 import argparse
+import contextlib
+import io
+import traceback
 import importlib.util
 from pathlib import Path
 
@@ -49,9 +52,27 @@ def execute(module, kind: str, *, n: int = 0, seed: int = 0, values=None,
     return array
 
 
+def run_analysis(source: Path, archive: Path, limit: int = 4000) -> str:
+    """Run a G-written analysis on G's own fakes. Errors are returned as text for the agent."""
+    buffer = io.StringIO()
+    try:
+        with np.load(archive, allow_pickle=False) as data:
+            fakes = {key[len("fakes__"):]: data[key] for key in data.files if key.startswith("fakes__")}
+            p_fake = {key[len("pfake__"):]: data[key] for key in data.files if key.startswith("pfake__")}
+        module = load_candidate(source)
+        with contextlib.redirect_stdout(buffer):
+            module.analyze(fakes, p_fake)
+    except Exception:
+        buffer.write("\n[the analysis script raised an error]\n" + traceback.format_exc(limit=3))
+    text = buffer.getvalue()
+    if len(text) > limit:
+        text = text[:limit] + f"\n[output truncated at {limit} characters]"
+    return text or "(the script printed nothing)"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("validate", "generate", "discriminate"))
+    parser.add_argument("operation", choices=("validate", "generate", "discriminate", "analyze"))
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--kind", choices=("generator", "discriminator"), required=True)
     parser.add_argument("--input", type=Path)
@@ -59,7 +80,11 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--n", type=int, default=0)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--limit", type=int, default=4000, help="analyze: max characters of output")
     args = parser.parse_args()
+    if args.operation == "analyze":
+        args.output.write_text(run_analysis(args.source, args.input, args.limit))
+        return
     module = load_candidate(args.source)
     if args.operation == "validate":
         for n in (1, 4, 17):
