@@ -69,7 +69,11 @@ def _discriminate(values: FloatArray, train_values: FloatArray, train_labels: Fl
 
 def run(inputs: Inputs) -> Outputs:
     """Validate the discriminator's output range and shape."""
-    outputs = Outputs(total=_discriminate(inputs.values, inputs.train_values, inputs.train_labels))
+    probabilities = _discriminate(inputs.values, inputs.train_values, inputs.train_labels)
+    if probabilities is None:
+        raise ValueError("_discriminate returned None: the submitted body must end with "
+                         "`return p`, where p is an array of shape (n,) with values in [0, 1]")
+    outputs = Outputs(total=probabilities)
     expected_shape = (inputs.values.shape[0],)
     if outputs.total.shape != expected_shape:
         raise ValueError(

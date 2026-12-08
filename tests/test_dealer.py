@@ -388,8 +388,10 @@ class DealerTests(unittest.TestCase):
         workspace = self.root / "generator"
         history = workspace / "history" / "test"
         history.mkdir(parents=True)
-        (history / "own.py").write_text("# OWN_SOURCE")
-        (history / "metadata.json").write_text('{"own_metric": 0.5}')
+        # A scored version is shown to the agent as its submitted body.
+        (history / "own.py").write_text("def run(inputs):\n    return 'OWN_SOURCE'\n")
+        (history / "metadata.json").write_text(json.dumps({"current": "own", "implementations": {"own": {
+            "version": 0, "file": "own.py", "status": "accepted", "evaluations": []}}}))
         peer = self.root / "discriminator"
         peer.mkdir()
         (peer / "private.py").write_text("# PRIVATE_PEER_SOURCE")

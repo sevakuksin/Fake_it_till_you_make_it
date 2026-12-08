@@ -32,6 +32,9 @@ def execute(module, kind: str, *, n: int = 0, seed: int = 0, values=None,
     result = module.run(inputs)
     # LLMs often return the bare array, or an object of their own Outputs-like class.
     # Accept anything carrying .total (or the array itself); shape/finiteness are checked below.
+    if result is None:
+        raise ValueError("run returned None: the submitted body must end with "
+                         "`return Outputs(total=array)` (or return the array)")
     total = result.total if hasattr(result, "total") else result
     try:
         array = np.asarray(total, dtype=np.float64)
