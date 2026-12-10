@@ -477,8 +477,10 @@ class DealerTests(unittest.TestCase):
         (peer / "private.py").write_text("# PRIVATE_PEER_SOURCE")
         module = __import__("agents.generator.tool_generator", fromlist=["GENERATOR_TOOL"])
         arguments = json.dumps({"body": BASELINES["generator"]})
-        message = SimpleNamespace(content="rationale", tool_calls=[SimpleNamespace(
-            function=SimpleNamespace(name="submit_generator", arguments=arguments)
+        reasoning = "D flags every fake, so I add spread to the samples to look less degenerate."
+        submitted = json.dumps({"rationale": reasoning, "body": BASELINES["generator"]})
+        message = SimpleNamespace(content=None, tool_calls=[SimpleNamespace(
+            function=SimpleNamespace(name="submit_generator", arguments=submitted)
         )])
         with patch.object(agent_runner, "OpenAI") as client_class, \
              patch.object(agent_runner.importlib, "import_module", return_value=module), \
@@ -489,12 +491,29 @@ class DealerTests(unittest.TestCase):
             response = agent_runner.run_turn({"role": "generator", "history_dir": "history/test",
                                                "api_timeout": 30}, workspace=workspace)
             kwargs = client.chat.completions.create.call_args.kwargs
+        # The rationale is split off: the Dealer receives only the body, plus the reasoning.
         self.assertEqual(response["arguments"], arguments)
+        self.assertEqual(response["rationale"], reasoning)
+        parameters = kwargs["tools"][0]["function"]["parameters"]
+        self.assertEqual(parameters["required"][0], "rationale")
+        self.assertEqual(list(parameters["properties"])[0], "rationale")
         self.assertIn("OWN_SOURCE", json.dumps(kwargs["messages"]))
         self.assertNotIn("PRIVATE_PEER_SOURCE", json.dumps(kwargs["messages"]))
         self.assertEqual(kwargs["tools"][0]["function"]["name"], "submit_generator")
         self.assertTrue(kwargs["tools"][0]["function"]["strict"])
         self.assertNotIn("type", kwargs["tools"][0]["function"])
+
+    def test_model_runner_refuses_turns_without_reasoning(self):
+        message = SimpleNamespace(content=None)
+        with self.assertRaisesRegex(ValueError, "Missing reasoning"):
+            agent_runner.split_rationale(json.dumps({"rationale": " ", "body": "return 1"}), message)
+        with self.assertRaisesRegex(ValueError, "Missing reasoning"):
+            agent_runner.split_rationale(json.dumps({"body": "return 1"}), message)
+        # Free text is accepted as a fallback for servers that ignore the schema.
+        fallback = SimpleNamespace(content="Free-text reasoning from a server that ignores the schema.")
+        arguments, rationale = agent_runner.split_rationale(json.dumps({"body": "return 1"}), fallback)
+        self.assertEqual(json.loads(arguments), {"body": "return 1"})
+        self.assertIn("Free-text reasoning", rationale)
 
     def test_model_runner_rejects_history_outside_workspace(self):
         with self.assertRaisesRegex(ValueError, "History must belong"):

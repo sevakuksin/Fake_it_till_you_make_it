@@ -12,6 +12,54 @@ from openai import OpenAI
 
 
 FUNCTION = {"generator": "run", "discriminator": "_discriminate"}
+# Reasoning is a required field INSIDE the tool call. With a forced tool_choice most
+# OpenAI-compatible servers return no free text (message.content is None), so reasoning
+# written "next to" the call was silently empty. Listing it first in the schema also makes
+# the model write its reasoning before the code.
+RATIONALE_HELP = {
+    "code": ("Write this FIRST, in 2-6 sentences: what the feedback (and any analyses) of your "
+             "earlier versions tell you, your hypothesis for what your opponent detects or misses, "
+             "and exactly what this version changes and why you expect it to lower objective_loss."),
+    "analysis": ("Write this FIRST, in 1-4 sentences: what you want to find out from your fakes "
+                 "and D's scores, and how the answer should guide your next generator."),
+}
+MIN_RATIONALE_CHARS = 40
+
+
+def with_rationale(parameters: dict, mode: str) -> dict:
+    """Return a copy of the tool's JSON schema with a required leading 'rationale' field."""
+    return {
+        **parameters,
+        "properties": {"rationale": {"type": "string", "description": RATIONALE_HELP[mode]},
+                       **parameters.get("properties", {})},
+        "required": ["rationale", *[name for name in parameters.get("required", []) if name != "rationale"]],
+    }
+
+
+def split_rationale(arguments: str, message) -> tuple[str, str]:
+    """Separate the rationale from the code arguments, and refuse a turn without reasoning.
+
+    Raising here makes the Dealer count the attempt as failed and retry it with this error,
+    which is how reasoning is enforced. Free text (message.content) is used only as a fallback
+    for servers that ignore the schema.
+    """
+    try:
+        values = json.loads(arguments)
+    except ValueError as error:
+        raise ValueError(f"Tool arguments are not valid JSON: {error}") from error
+    if not isinstance(values, dict):
+        raise ValueError("Tool arguments must be a JSON object")
+    rationale = values.pop("rationale", "")
+    rationale = rationale.strip() if isinstance(rationale, str) else ""
+    if len(rationale) < MIN_RATIONALE_CHARS:
+        fallback = (message.content or "").strip() if isinstance(message.content, str) else ""
+        rationale = fallback if len(fallback) >= MIN_RATIONALE_CHARS else rationale
+    if len(rationale) < MIN_RATIONALE_CHARS:
+        raise ValueError(
+            "Missing reasoning: fill the 'rationale' field (at least "
+            f"{MIN_RATIONALE_CHARS} characters) with what you learned from your earlier versions "
+            "and why this submission should do better.")
+    return json.dumps(values), rationale
 # Statuses of versions that ran successfully (rejected ones included: they carry a score).
 SCORED = ("baseline", "accepted", "rejected")
 
@@ -145,6 +193,7 @@ def run_turn(request: dict, workspace: Path = Path("/work")) -> dict:
         raise ValueError("Only the generator agent has an analysis turn")
     schema = getattr(tool_module, "ANALYSIS_TOOL" if mode == "analysis" else f"{role.upper()}_TOOL")
     tool = {"type": "function", "function": {key: value for key, value in schema.items() if key != "type"}}
+    tool["function"]["parameters"] = with_rationale(schema["parameters"], mode)
     packages = sorted(f"{item.metadata['Name']}=={item.version}" for item in importlib.metadata.distributions())
     metadata = json.loads((history / "metadata.json").read_text())
     client = OpenAI(
@@ -162,7 +211,8 @@ def run_turn(request: dict, workspace: Path = Path("/work")) -> dict:
     system = (
         f"You are the {role} agent in an adversarial simulation. "
         "Your only action is to submit a Python implementation through your custom tool. "
-        "Return one tool call plus a short rationale. Your submitted code runs offline "
+        "Return exactly one tool call. Fill its 'rationale' field first (your reasoning), then "
+        "the code. Your submitted code runs offline "
         "in a fresh container; no network, package installation, training files, "
         "opponent code, environment secrets or persistent state are available. "
         "Use only the Python standard library and installed packages listed below. "
@@ -209,11 +259,8 @@ def run_turn(request: dict, workspace: Path = Path("/work")) -> dict:
     calls = message.tool_calls or []
     if len(calls) != 1 or calls[0].function.name != schema["name"]:
         raise ValueError("Agent must call its own submission tool exactly once")
-    return {
-        "tool_name": calls[0].function.name,
-        "arguments": calls[0].function.arguments,
-        "rationale": message.content or "",
-    }
+    arguments, rationale = split_rationale(calls[0].function.arguments, message)
+    return {"tool_name": calls[0].function.name, "arguments": arguments, "rationale": rationale}
 
 
 def main():

@@ -66,6 +66,12 @@ INFORMATIVE_D_BASELINE = (
 )
 
 
+def one_line(text: str, limit: int = 400) -> str:
+    """Collapse whitespace so an agent's reasoning fits on one log line."""
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
 def now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -573,6 +579,7 @@ class Dealer:
                     "api_timeout": self.config.agent_timeout * 0.9, "analyses": analyses,
                     "available": {key: list(value.shape) for key, value in fakes.items()},
                 })
+                self.log(f"    Reasoning: {one_line(response.get('rationale'))}")
                 body = Implementation.model_validate_json(response["arguments"]).body
                 source = build_analysis_source(body, ANALYSIS_TEMPLATE)
             except (RuntimeError, ValueError, SyntaxError) as error:
@@ -641,6 +648,7 @@ class Dealer:
                         **context, "api_timeout": self.config.agent_timeout * 0.9,
                         "previous_attempt": previous_attempt, "analyses": analyses,
                     })
+                    self.log(f"    Reasoning: {one_line(response.get('rationale'))}")
                     stage = "validation"
                     self.log("    Validating syntax, output contract, and determinism in an offline container...")
                     result = SUBMITTERS[role](response["arguments"], history.path,
